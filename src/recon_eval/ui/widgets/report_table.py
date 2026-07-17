@@ -3,6 +3,7 @@ from typing import Dict, Tuple, Optional
 from PyQt5.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
+from recon_eval.core.preprocess import ScaleInfo
 
 
 class ReportTable(QTableWidget):
@@ -22,6 +23,7 @@ class ReportTable(QTableWidget):
         rates: Dict[str, str],
         alignment: Tuple[int, int],
         ncc_peak: Optional[float] = None,
+        scale_info: Optional[ScaleInfo] = None,
     ):
         """填充数据"""
         self.setRowCount(0)
@@ -33,6 +35,25 @@ class ReportTable(QTableWidget):
         red = QColor("#e74c3c")
 
         rows = []
+
+        # ---- 分辨率信息 ----
+        if scale_info is not None:
+            ph, pw = scale_info.photo_size
+            jh, jw = scale_info.proj_size
+            rows.append(("图像信息", "照片原始尺寸", f"{pw} × {ph}", "—"))
+            rows.append(("图像信息", "投影原始尺寸", f"{jw} × {jh}", "—"))
+            if scale_info.scaling_applied:
+                strategy_map = {
+                    "to_photo": "以照片为基准",
+                    "to_proj": "以投影为基准",
+                    "to_unified": "统一中间尺寸",
+                }
+                sf = scale_info.scale_factors
+                rows.append(("图像信息", "缩放策略", strategy_map.get(scale_info.strategy, scale_info.strategy), "—"))
+                rows.append(("图像信息", "缩放因子(h×w)", f"{sf.get('h', 1.0):.4f} × {sf.get('w', 1.0):.4f}", "—"))
+                rows.append(("图像信息", "备注", "投影经缩放后计算指标", "—"))
+            else:
+                rows.append(("图像信息", "缩放", "未缩放", "—"))
 
         rows.append(("预处理器", "最优平移 (dx*, dy*)", f"({dx}, {dy})", "—"))
 

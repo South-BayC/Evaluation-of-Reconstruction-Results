@@ -63,7 +63,7 @@ python -m recon_eval.ui.app
 │   │       └── report_table.py     # 报告表格
 │   └── utils/
 │       └── ply_io.py     # PLY 文件读写
-├── tests/             # 46个单元测试/集成测试
+├── tests/             # 59个单元测试/集成测试
 ├── data/              # 示例数据
 └── docs/
     └── 2026-07-16-recon-eval-platform-design.md

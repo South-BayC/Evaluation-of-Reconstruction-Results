@@ -4,6 +4,22 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 
+def _is_even_grid(coords: np.ndarray) -> bool:
+    """检测坐标值是否构成等间距规则网格。
+
+    通过相邻间距的变异系数判断（CV < 1% 视为规则网格）。
+    对于 < 3 个唯一值的情况，保守地返回 True（不阻止面积渲染）。
+    """
+    if len(coords) < 3:
+        return True
+    spacings = np.diff(coords)
+    mean_s = spacings.mean()
+    if mean_s == 0:
+        return True
+    cv = np.std(spacings) / mean_s
+    return cv < 0.01
+
+
 def project_points(
     points: np.ndarray,
     intensities: np.ndarray,
@@ -11,7 +27,7 @@ def project_points(
     image_size: Tuple[int, int] = (512, 512),
     custom_angle: Optional[float] = None,
     rotation: int = 0,
-    smooth_sigma: Optional[float] = 1.5,
+    smooth_sigma: Optional[float] = None,
     reference_scale: Optional[float] = None,
 ) -> np.ndarray:
     """
@@ -21,6 +37,11 @@ def project_points(
     rotation 参数在栅格化之前旋转 2D 坐标，因此输出图像尺寸始终保持一致，
     避免了 np.rot90 导致的高宽互换问题。
 
+    栅格化策略（自动选择）：
+      - 规则栅格点云（如重建输出）：使用体素面积渲染，每个重建体素填充其
+        在目标图像中对应的整个面积，避免像素间黑色间隙。
+      - 不规则/高密点云（如 LiDAR）：使用单像素累积（原始方式）。
+
     Args:
         points: (N, 3) 点云坐标
         intensities: (N,) 强度值
@@ -29,8 +50,9 @@ def project_points(
         custom_angle: 自定义视角时的角度（度），仅 view_angle="custom" 时使用
         rotation: 投影平面内的旋转角度（度，90 的倍数），
                   在栅格化前旋转 2D 坐标，保持输出尺寸不变
-        smooth_sigma: 高斯平滑 sigma 值，用于消除点云规则网格导致的棋盘格伪影。
-                      默认 1.5。None 则不平滑。
+        smooth_sigma: 高斯平滑 sigma 值。规则栅格点云经过体素面积渲染后
+                      已无间隙，默认 None（不平滑）。对于不规则点云，可
+                      传入 1.5 等值来抑制噪声。None 则不平滑。
         reference_scale: 统一像素/单位缩放比。传入后所有视角使用相同比例，
                          确保同一物理尺寸在不同视角中映射到相同像素数。
                          None（默认）则使用当前按视角独立缩放的行为。
@@ -82,9 +104,10 @@ def _rasterize(
     """
     将投影坐标栅格化为图像，保持数据原始宽高比。
 
-    1. 计算数据物理范围
-    2. 按统一缩放比例映射到像素坐标，内容居中
-    3. 累积每个像素内的点的平均强度
+    自动检测点云是否为规则栅格：
+      - 规则栅格 → 体素面积渲染（_cell_rasterize），每个重建体素填充其
+        对应的整块像素面积，消除"黑网"伪影。
+      - 不规则/高密点云 → 单像素累积（_point_rasterize），保留原始行为。
 
     Args:
         reference_scale: 统一像素/单位缩放比。传入后所有视角使用相同比例，
@@ -106,11 +129,9 @@ def _rasterize(
 
     # 确定缩放比例
     if reference_scale is not None:
-        # 统一缩放：所有视角使用相同像素/单位比
         pixel_w = round(x_range * reference_scale)
         pixel_h = round(y_range * reference_scale)
     else:
-        # 自动缩放：保持宽高比，让内容尽量填满画布
         scale_x = (w - 1) / x_range
         scale_y = (h - 1) / y_range
         scale = min(scale_x, scale_y)
@@ -123,14 +144,60 @@ def _rasterize(
     pixel_w = min(pixel_w, w)
     pixel_h = min(pixel_h, h)
 
-    # 归一化到 [0, 1] 再映射到像素坐标
+    # 归一化到 [0, 1]
     x_norm = (proj_x - x_min) / x_range
     y_norm = (proj_y - y_min) / y_range
 
+    # ======== 栅格检测：规则栅格 → 体素面积渲染 ========
+    # 当某轴唯一坐标数明显少于投影像素时，若用单点渲染会产生"黑网"伪影：
+    # 网格坐标取整后某些像素行/列没有数据，形成周期性黑色条纹。
+    # 改用体素面积渲染后，每个网格体素填满其对应像素区域，彻底消除间隙。
+    unique_x = np.sort(np.unique(np.round(proj_x, decimals=6)))
+    unique_y = np.sort(np.unique(np.round(proj_y, decimals=6)))
+    n_u, n_v = len(unique_x), len(unique_y)
+
+    use_cell = (
+        _is_even_grid(unique_x) and
+        _is_even_grid(unique_y) and
+        (
+            (1 < n_u < pixel_w // 2) or      # U 方向网格较粗
+            (1 < n_v < pixel_h // 2) or      # V 方向网格较粗
+            (abs(n_u - pixel_w) > 2 and abs(n_v - pixel_h) > 2)  # 两者均不恰好匹配
+        )
+    )
+
+    if use_cell:
+        return _cell_rasterize(
+            x_norm, y_norm, intensities,
+            n_u, n_v,
+            pixel_w, pixel_h, x_off, y_off, image_size,
+        )
+    else:
+        return _point_rasterize(
+            x_norm, y_norm, intensities,
+            pixel_w, pixel_h, x_off, y_off, image_size,
+        )
+
+
+def _point_rasterize(
+    x_norm: np.ndarray,
+    y_norm: np.ndarray,
+    intensities: np.ndarray,
+    pixel_w: int,
+    pixel_h: int,
+    x_off: int,
+    y_off: int,
+    image_size: Tuple[int, int],
+) -> np.ndarray:
+    """
+    单像素累积渲染（原始方式）。
+
+    每个点映射到恰好 1 个像素，适合高密/不规则点云。
+    """
+    h, w = image_size
     u = np.clip((x_norm * pixel_w).astype(np.int32) + x_off, 0, w - 1)
     v = np.clip((y_norm * pixel_h).astype(np.int32) + y_off, 0, h - 1)
 
-    # 强度累积（平均强度）
     accumulator = np.zeros(image_size, dtype=np.float64)
     count_map = np.zeros(image_size, dtype=np.int32)
 
@@ -141,11 +208,63 @@ def _rasterize(
         accumulator[vi, ui] += intensities_list[i]
         count_map[vi, ui] += 1
 
-    # 平均
     mask = count_map > 0
     accumulator[mask] /= count_map[mask]
-
     return accumulator
+
+
+def _cell_rasterize(
+    x_norm: np.ndarray,
+    y_norm: np.ndarray,
+    intensities: np.ndarray,
+    n_u: int,
+    n_v: int,
+    pixel_w: int,
+    pixel_h: int,
+    x_off: int,
+    y_off: int,
+    image_size: Tuple[int, int],
+) -> np.ndarray:
+    """
+    体素面积渲染（规则栅格点云专用）。
+
+    两步法：
+    1. 在重建原生分辨率 (n_v × n_u) 上累积平均强度
+    2. 最近邻上采样到目标投影像素尺寸 (pixel_h × pixel_w)
+
+    这样每个重建体素填满其对应的整块像素区域：
+      - 有数据的体素 → 整块填充 → 消除"黑网"
+      - 无数据的体素（~20%）→ 保持黑色 → 真实反映重建质量
+    """
+    h, w = image_size
+
+    # 映射到原生栅格索引
+    u_idx = np.clip(np.round(x_norm * (n_u - 1)).astype(np.int32), 0, n_u - 1)
+    v_idx = np.clip(np.round(y_norm * (n_v - 1)).astype(np.int32), 0, n_v - 1)
+
+    # 在原生分辨率上累积
+    native = np.zeros((n_v, n_u), dtype=np.float64)
+    count_map = np.zeros((n_v, n_u), dtype=np.int32)
+
+    for vi, ui, val in zip(v_idx.tolist(), u_idx.tolist(), intensities.tolist()):
+        native[vi, ui] += val
+        count_map[vi, ui] += 1
+
+    mask = count_map > 0
+    native[mask] /= count_map[mask]
+
+    # 最近邻上采样到目标像素尺寸
+    # 每个原生体素变为 pixel_h//n_v × pixel_w//n_u 像素块
+    v_out = np.clip(
+        (np.arange(pixel_h) * n_v // pixel_h).astype(np.int32), 0, n_v - 1)
+    u_out = np.clip(
+        (np.arange(pixel_w) * n_u // pixel_w).astype(np.int32), 0, n_u - 1)
+    upsampled = native[v_out[:, np.newaxis], u_out[np.newaxis, :]]
+
+    # 放置到输出图像（居中偏置）
+    result = np.zeros(image_size, dtype=np.float64)
+    result[y_off:y_off + pixel_h, x_off:x_off + pixel_w] = upsampled
+    return result
 
 
 def rotate_projection(image: np.ndarray, angle: int) -> np.ndarray:

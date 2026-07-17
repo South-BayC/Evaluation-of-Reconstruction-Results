@@ -1,7 +1,36 @@
 """图像预处理：强度归一化、尺度匹配、平滑去噪和二值质心对齐"""
-from typing import Tuple, Optional
+from typing import Tuple, Optional, NamedTuple, Dict
 import numpy as np
 from scipy.ndimage import gaussian_filter, zoom
+
+
+class ScaleInfo(NamedTuple):
+    """记录图像缩放过程的详细信息，用于报告溯源。
+
+    scale_factors 跟踪投影图像的缩放因子。
+    - to_photo: 投影缩放，scale_factors = 投影的实际缩放因子
+    - to_proj:  照片缩放（投影不变），scale_factors = (1, 1)
+    - to_unified: 两者都缩放，scale_factors = 投影的缩放因子
+    """
+    strategy: str           # "to_photo" | "to_proj" | "to_unified" | "none"
+    photo_size: Tuple[int, int]   # (h, w) 缩放前的照片尺寸
+    proj_size: Tuple[int, int]    # (h, w) 缩放前的投影尺寸
+    result_size: Tuple[int, int]  # (h, w) 缩放后的统一尺寸
+    scale_factors: Dict[str, float] = {}  # {"h": ..., "w": ...} 投影缩放因子
+
+    @property
+    def scaling_applied(self) -> bool:
+        """两图之间是否发生了任何内容缩放（非 none 且尺寸或因子有变化）"""
+        if self.strategy == "none":
+            return False
+        sf_h = self.scale_factors.get("h", 1.0)
+        sf_w = self.scale_factors.get("w", 1.0)
+        if abs(sf_h - 1.0) > 1e-6 or abs(sf_w - 1.0) > 1e-6:
+            return True
+        # to_proj: 投影因子为 1.0，但照片确实被缩放了
+        if self.strategy == "to_proj":
+            return self.photo_size != self.result_size
+        return False
 
 
 def minmax_normalize(image: np.ndarray) -> np.ndarray:
@@ -62,46 +91,120 @@ def _detect_content_bbox(
 
 
 def match_content_size(
-    img_photo: np.ndarray, img_proj: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
+    img_photo: np.ndarray,
+    img_proj: np.ndarray,
+    strategy: str = "to_photo",
+) -> Tuple[np.ndarray, np.ndarray, ScaleInfo]:
     """
     将两幅图像的内容缩放到一致尺寸，消除尺度差异。
 
+    三种策略：
+    - "to_photo": 保持照片尺寸不变，缩放投影内容匹配照片内容（默认，原行为）
+    - "to_proj":  保持投影尺寸不变，缩放照片内容匹配投影内容
+    - "to_unified": 以两幅内容尺寸的几何平均为中间尺寸，同时缩放两者
+
     流程：
-    1. 检测照片内容外接矩形
-    2. 将投影内容裁剪并缩放到与照片内容相同的像素尺寸
-    3. 将缩放后的投影内容放回对应位置
+    1. 检测两图的内容外接矩形
+    2. 根据策略计算目标尺寸
+    3. 缩放内容并放回原位置
 
     Returns:
-        (img_photo, img_proj_matched): 照片不变，投影内容已尺度匹配
+        (img_photo_out, img_proj_out, scale_info):
+        - img_photo_out: 处理后的照片
+        - img_proj_out:  处理后的投影
+        - scale_info: ScaleInfo 记录（含原始尺寸、策略、缩放因子）
     """
-    r_min, r_max, c_min, c_max = _detect_content_bbox(img_photo)
-    target_h = r_max - r_min + 1
-    target_w = c_max - c_min + 1
+    strategies = ("to_photo", "to_proj", "to_unified")
+    if strategy not in strategies:
+        raise ValueError(f"不支持的缩放策略: '{strategy}'，可选: {strategies}")
 
-    # 裁剪投影内容
-    pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(img_proj)
-    proj_cropped = img_proj[pr_min : pr_max + 1, pc_min : pc_max + 1]
+    photo_h, photo_w = img_photo.shape
+    proj_h, proj_w = img_proj.shape
 
-    # 缩放到照片内容尺寸
-    from scipy.ndimage import zoom
-    scale_h = target_h / proj_cropped.shape[0]
-    scale_w = target_w / proj_cropped.shape[1]
-    proj_resized = zoom(proj_cropped, (scale_h, scale_w), order=1)
+    # 检测两图的内容外接矩形
+    pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(img_photo)
+    jr_min, jr_max, jc_min, jc_max = _detect_content_bbox(img_proj)
 
-    # 将缩放后的投影放回全尺寸图像的对应位置
-    result = np.zeros_like(img_proj)
-    h, w = proj_resized.shape
-    # 以照片内容位置为中心放置
-    r_start = max(0, (img_proj.shape[0] - h) // 2)
-    c_start = max(0, (img_proj.shape[1] - w) // 2)
-    r_end = min(img_proj.shape[0], r_start + h)
-    c_end = min(img_proj.shape[1], c_start + w)
-    result[r_start:r_end, c_start:c_end] = proj_resized[
+    photo_content_h = pr_max - pr_min + 1
+    photo_content_w = pc_max - pc_min + 1
+    proj_content_h = jr_max - jr_min + 1
+    proj_content_w = jc_max - jc_min + 1
+
+    if strategy == "to_photo":
+        # 照片不变，缩放投影内容到照片内容尺寸
+        target_h, target_w = photo_content_h, photo_content_w
+        # 裁剪投影内容并缩放到目标尺寸
+        proj_cropped = img_proj[jr_min : jr_max + 1, jc_min : jc_max + 1]
+        scale_h = target_h / proj_content_h
+        scale_w = target_w / proj_content_w
+        proj_resized = zoom(proj_cropped, (scale_h, scale_w), order=1)
+        # 放回全尺寸画布
+        result_proj = _place_centered(proj_resized, photo_h, photo_w)
+        result_photo = img_photo.astype(np.float64, copy=False)
+        result_size = (photo_h, photo_w)
+        scale_factors = {"h": scale_h, "w": scale_w}
+
+    elif strategy == "to_proj":
+        # 投影不变，缩放照片内容到投影内容尺寸
+        target_h, target_w = proj_content_h, proj_content_w
+        # 裁剪照片内容并缩放到目标尺寸
+        photo_cropped = img_photo[pr_min : pr_max + 1, pc_min : pc_max + 1]
+        scale_h = target_h / photo_content_h
+        scale_w = target_w / photo_content_w
+        photo_resized = zoom(photo_cropped, (scale_h, scale_w), order=1)
+        # 放回全尺寸画布
+        result_photo = _place_centered(photo_resized, proj_h, proj_w)
+        result_proj = img_proj.astype(np.float64, copy=False)
+        result_size = (proj_h, proj_w)
+        scale_factors = {"h": 1.0, "w": 1.0}  # 投影未缩放
+
+    elif strategy == "to_unified":
+        # 几何平均尺寸作为中间目标
+        target_h = max(1, int(np.sqrt(photo_content_h * proj_content_h)))
+        target_w = max(1, int(np.sqrt(photo_content_w * proj_content_w)))
+        # 缩放照片内容
+        photo_cropped = img_photo[pr_min : pr_max + 1, pc_min : pc_max + 1]
+        ph_scale = target_h / photo_content_h
+        pw_scale = target_w / photo_content_w
+        photo_resized = zoom(photo_cropped, (ph_scale, pw_scale), order=1)
+        # 缩放投影内容
+        proj_cropped = img_proj[jr_min : jr_max + 1, jc_min : jc_max + 1]
+        jh_scale = target_h / proj_content_h
+        jw_scale = target_w / proj_content_w
+        proj_resized = zoom(proj_cropped, (jh_scale, jw_scale), order=1)
+        # 统一画布尺寸（两者取大），确保输出图像尺寸一致
+        canvas_h = max(photo_h, proj_h)
+        canvas_w = max(photo_w, proj_w)
+        result_photo = _place_centered(photo_resized, canvas_h, canvas_w)
+        result_proj = _place_centered(proj_resized, canvas_h, canvas_w)
+        result_size = (canvas_h, canvas_w)
+        scale_factors = {"h": jh_scale, "w": jw_scale}
+
+    scale_info = ScaleInfo(
+        strategy=strategy,
+        photo_size=(photo_h, photo_w),
+        proj_size=(proj_h, proj_w),
+        result_size=result_size,
+        scale_factors=scale_factors,
+    )
+
+    return result_photo, result_proj, scale_info
+
+
+def _place_centered(
+    content: np.ndarray, canvas_h: int, canvas_w: int
+) -> np.ndarray:
+    """将内容数组居中放置到指定尺寸的画布上。"""
+    result = np.zeros((canvas_h, canvas_w), dtype=np.float64)
+    ch, cw = content.shape
+    r_start = max(0, (canvas_h - ch) // 2)
+    c_start = max(0, (canvas_w - cw) // 2)
+    r_end = min(canvas_h, r_start + ch)
+    c_end = min(canvas_w, c_start + cw)
+    result[r_start:r_end, c_start:c_end] = content[
         : r_end - r_start, : c_end - c_start
     ]
-
-    return img_photo, result
+    return result
 
 
 def align_by_centroid(
@@ -165,7 +268,8 @@ def align_images(
     norm_method: str = "minmax",
     smooth_sigma: Optional[float] = None,
     match_scale: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
+    scale_strategy: str = "to_photo",
+) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int], ScaleInfo]:
     """
     完整预处理流水线：可选平滑 → 可选尺度匹配 → 归一化 → 二值质心对齐。
 
@@ -178,20 +282,29 @@ def align_images(
         norm_method: "minmax" | "zscore"
         smooth_sigma: 高斯平滑 sigma（None 或 0 表示不平滑）
         match_scale: 是否匹配内容尺度
+        scale_strategy: 缩放策略 "to_photo" | "to_proj" | "to_unified"
 
     Returns:
-        (norm_photo, aligned_proj, (dx, dy))
+        (norm_photo, aligned_proj, (dx, dy), scale_info)
         - norm_photo: 归一化后的实测照片
         - aligned_proj: 归一化且对齐后的重建投影
         - (dx, dy): 平移偏移量
+        - scale_info: 缩放记录（含原始尺寸、策略、缩放因子）
     """
     # 1. 可选平滑
     photo = smooth_image(img_photo, sigma=smooth_sigma) if smooth_sigma else img_photo.astype(np.float64)
     proj = smooth_image(img_proj, sigma=smooth_sigma) if smooth_sigma else img_proj.astype(np.float64)
 
     # 2. 可选尺度匹配
+    scale_info = ScaleInfo(
+        strategy="none",
+        photo_size=(img_photo.shape[0], img_photo.shape[1]),
+        proj_size=(img_proj.shape[0], img_proj.shape[1]),
+        result_size=(img_photo.shape[0], img_photo.shape[1]),
+        scale_factors={"h": 1.0, "w": 1.0},
+    )
     if match_scale:
-        photo, proj = match_content_size(photo, proj)
+        photo, proj, scale_info = match_content_size(photo, proj, strategy=scale_strategy)
 
     # 3. 归一化
     if norm_method == "minmax":
@@ -207,4 +320,4 @@ def align_images(
     dy_shift, dx_shift = align_by_centroid(norm_photo, norm_proj)
     aligned_proj = np.roll(norm_proj, shift=(-dy_shift, -dx_shift), axis=(0, 1))
 
-    return norm_photo, aligned_proj, (dx_shift, dy_shift)
+    return norm_photo, aligned_proj, (dx_shift, dy_shift), scale_info

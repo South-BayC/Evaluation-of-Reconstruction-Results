@@ -1,22 +1,91 @@
 """投影预览与调整面板——核心交互区"""
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QHBoxLayout, QVBoxLayout, QLabel, QScrollArea, QGridLayout,
-    QGroupBox, QMessageBox,
+    QGroupBox, QMessageBox, QDialog, QRadioButton, QPushButton,
+    QButtonGroup, QVBoxLayout as QVBoxLayoutDlg,
 )
 from PyQt5.QtCore import pyqtSignal, Qt
 from PyQt5.QtGui import QPixmap, QImage
 from recon_eval.ui.widgets.projection_cell import ProjectionCell
-from recon_eval.core.preprocess import align_images
+from recon_eval.core.preprocess import align_images, ScaleInfo, _detect_content_bbox
 from recon_eval.core.metrics import compute_all_metrics, evaluate_all_rates
+
+
+def _show_resolution_dialog(
+    parent,
+    photo_size: Tuple[int, int],
+    proj_size: Tuple[int, int],
+    photo_content_size: Tuple[int, int],
+    proj_content_size: Tuple[int, int],
+) -> Optional[str]:
+    """显示分辨率确认对话框，让用户选择缩放策略。
+
+    Returns:
+        选择的策略名称，或 None（用户取消）
+    """
+    pw, ph = photo_size
+    jw, jh = proj_size
+    pch, pcw = photo_content_size
+    jch, jcw = proj_content_size
+
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("分辨率确认")
+    dialog.setMinimumWidth(480)
+
+    layout = QVBoxLayoutDlg(dialog)
+
+    info = QLabel(
+        f"<b>照片</b><br>"
+        f"&emsp;全图: {pw} × {ph} &nbsp;|&nbsp; 内容区域: {pcw} × {pch}<br><br>"
+        f"<b>投影</b><br>"
+        f"&emsp;全图: {jw} × {jh} &nbsp;|&nbsp; 内容区域: {jcw} × {jch}<br><br>"
+        f"两图内容尺寸不一致，请选择缩放策略："
+    )
+    info.setWordWrap(True)
+    layout.addWidget(info)
+
+    group = QButtonGroup(dialog)
+
+    rb_photo = QRadioButton("以照片分辨率为基准（缩放投影匹配照片）")
+    rb_photo.setChecked(True)
+    group.addButton(rb_photo, 1)
+    layout.addWidget(rb_photo)
+
+    rb_proj = QRadioButton("以投影分辨率为基准（缩放照片匹配投影）")
+    group.addButton(rb_proj, 2)
+    layout.addWidget(rb_proj)
+
+    rb_mid = QRadioButton("统一中间尺寸（两者同时缩放）")
+    group.addButton(rb_mid, 3)
+    layout.addWidget(rb_mid)
+
+    layout.addSpacing(12)
+
+    btn_layout = QHBoxLayout()
+    btn_cancel = QPushButton("取消")
+    btn_ok = QPushButton("确认")
+    btn_layout.addStretch()
+    btn_layout.addWidget(btn_cancel)
+    btn_layout.addWidget(btn_ok)
+    layout.addLayout(btn_layout)
+
+    btn_cancel.clicked.connect(dialog.reject)
+    btn_ok.clicked.connect(dialog.accept)
+
+    if dialog.exec() != QDialog.Accepted:
+        return None
+
+    mapping = {1: "to_photo", 2: "to_proj", 3: "to_unified"}
+    return mapping.get(group.checkedId(), "to_photo")
 
 
 class PreviewPanel(QGroupBox):
     """预览面板：显示实测照片 + 所有视角投影 + 选定评价"""
 
-    evaluationReady = pyqtSignal(object, object, dict, dict, tuple)
-    # signals: (img_photo, img_proj, metrics, rates, (dx, dy))
+    evaluationReady = pyqtSignal(object, object, dict, dict, tuple, object)
+    # signals: (img_photo, img_proj, metrics, rates, (dx, dy), scale_info)
 
     def __init__(self, parent=None):
         super().__init__("投影预览与调整", parent)
@@ -197,15 +266,40 @@ class PreviewPanel(QGroupBox):
                             f"投影尺寸 {proj.shape} 与照片尺寸 {photo.shape} 不兼容"
                         )
 
-                norm_photo, aligned_proj, (dx, dy) = align_images(
-                    photo, proj, "minmax"
+                # --- 分辨率检查 + 用户确认对话框 ---
+                scale_strategy = "to_photo"
+                # 检测两图内容区域尺寸差异是否显著
+                pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(photo)
+                jr_min, jr_max, jc_min, jc_max = _detect_content_bbox(proj)
+                photo_content_h = pr_max - pr_min + 1
+                photo_content_w = pc_max - pc_min + 1
+                proj_content_h = jr_max - jr_min + 1
+                proj_content_w = jc_max - jc_min + 1
+                content_ratio_h = max(photo_content_h, proj_content_h) / max(1, min(photo_content_h, proj_content_h))
+                content_ratio_w = max(photo_content_w, proj_content_w) / max(1, min(photo_content_w, proj_content_w))
+                needs_scaling = content_ratio_h > 1.05 or content_ratio_w > 1.05
+
+                if needs_scaling:
+                    chosen = _show_resolution_dialog(
+                        self,
+                        photo_size=(photo.shape[1], photo.shape[0]),
+                        proj_size=(proj.shape[1], proj.shape[0]),
+                        photo_content_size=(photo_content_w, photo_content_h),
+                        proj_content_size=(proj_content_w, proj_content_h),
+                    )
+                    if chosen is None:
+                        return  # 用户取消评价
+                    scale_strategy = chosen
+
+                norm_photo, aligned_proj, (dx, dy), scale_info = align_images(
+                    photo, proj, "minmax", scale_strategy=scale_strategy
                 )
 
                 metrics = compute_all_metrics(norm_photo, aligned_proj)
                 rates = evaluate_all_rates(metrics)
 
                 self.evaluationReady.emit(
-                    norm_photo, aligned_proj, metrics, rates, (dx, dy)
+                    norm_photo, aligned_proj, metrics, rates, (dx, dy), scale_info
                 )
 
                 main_win = self.window()

@@ -4,6 +4,9 @@ from recon_eval.core.preprocess import (
     minmax_normalize,
     zscore_normalize,
     align_images,
+    match_content_size,
+    ScaleInfo,
+    _detect_content_bbox,
 )
 
 
@@ -46,10 +49,13 @@ def test_phase_correlation_identity():
     np.random.seed(42)
     img = np.random.rand(64, 64)
 
-    _, _, (dx, dy) = align_images(img, img)
+    _, _, (dx, dy), scale_info = align_images(img, img)
 
     assert dx == 0
     assert dy == 0
+    assert scale_info.strategy == "to_photo"
+    assert scale_info.photo_size == (64, 64)
+    assert scale_info.proj_size == (64, 64)
 
 
 def test_centroid_alignment_shift():
@@ -64,7 +70,7 @@ def test_centroid_alignment_shift():
     dy_roll, dx_roll = -5, 3  # 内容上移5行，右移3列
     shifted = np.roll(img, shift=(dy_roll, dx_roll), axis=(0, 1))
 
-    _, _, (dx, dy) = align_images(img, shifted, smooth_sigma=None, match_scale=False)
+    _, _, (dx, dy), _ = align_images(img, shifted, smooth_sigma=None, match_scale=False)
 
     # (dx, dy) 表示投影相对于照片的偏移（照片→投影的方向）
     # 由于shifted是img上移5行右移3列，所以投影(shifted)相对于照片(img)的偏移是 dy=-5, dx=3
@@ -78,7 +84,7 @@ def test_align_images_minmax():
     photo = np.random.rand(64, 64)
     proj = np.roll(photo, shift=(3, -2), axis=(0, 1))
 
-    norm_photo, aligned_proj, (dx, dy) = align_images(photo, proj, "minmax")
+    norm_photo, aligned_proj, (dx, dy), _ = align_images(photo, proj, "minmax")
 
     assert norm_photo.shape == photo.shape
     assert aligned_proj.shape == proj.shape
@@ -92,7 +98,7 @@ def test_align_images_zscore():
     photo = np.random.rand(64, 64) * 255
     proj = np.random.rand(64, 64) * 100
 
-    norm_photo, aligned_proj, (dx, dy) = align_images(photo, proj, "zscore")
+    norm_photo, aligned_proj, (dx, dy), _ = align_images(photo, proj, "zscore")
 
     assert abs(norm_photo.mean()) < 1e-10
     assert abs(aligned_proj.mean()) < 1e-10
@@ -105,3 +111,118 @@ def test_align_invalid_method():
     import pytest
     with pytest.raises(ValueError):
         align_images(photo, proj, "invalid")
+
+
+# ==================== 分辨率匹配测试 ====================
+
+
+def test_match_content_size_to_photo():
+    """match_content_size 策略 to_photo: 照片不变，投影缩放"""
+    np.random.seed(42)
+    # 照片 100×100 中间有 60×60 内容
+    photo = np.zeros((100, 100))
+    photo[20:80, 20:80] = np.random.rand(60, 60)
+    # 投影 40×40 全幅有内容（内容尺寸 40×40 < 照片内容 60×60）
+    proj = np.random.rand(40, 40)
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="to_photo")
+
+    assert photo_out.shape == (100, 100), "照片应保持原尺寸"
+    assert proj_out.shape == (100, 100), "投影应缩放至照片尺寸"
+    assert info.strategy == "to_photo"
+    assert info.photo_size == (100, 100)
+    assert info.proj_size == (40, 40)
+    assert info.scaling_applied, "缩放应发生"
+
+
+def test_match_content_size_to_proj():
+    """match_content_size 策略 to_proj: 投影不变，照片缩放"""
+    np.random.seed(42)
+    photo = np.zeros((100, 100))
+    photo[25:75, 25:75] = np.random.rand(50, 50)
+    proj = np.random.rand(50, 50)
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="to_proj")
+
+    assert proj_out.shape == (50, 50), "投影应保持原尺寸"
+    assert photo_out.shape == (50, 50), "照片应缩放至投影尺寸"
+    assert info.strategy == "to_proj"
+
+
+def test_match_content_size_to_unified():
+    """match_content_size 策略 to_unified: 两者都缩放至统一画布"""
+    np.random.seed(42)
+    photo = np.zeros((100, 100))
+    photo[25:75, 25:75] = np.random.rand(50, 50)
+    proj = np.ones((40, 40))
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="to_unified")
+
+    # 输出应在统一画布上（取两者最大），尺寸一致
+    assert photo_out.shape == proj_out.shape, "两图输出尺寸应一致"
+    assert photo_out.shape == (100, 100), "统一画布应为 max(100, 40)=100"
+    assert info.strategy == "to_unified"
+    assert info.scaling_applied
+
+
+def test_match_content_size_invalid_strategy():
+    """无效策略应抛出 ValueError"""
+    import pytest
+    photo = np.zeros((10, 10))
+    proj = np.ones((10, 10))
+    with pytest.raises(ValueError, match="不支持的缩放策略"):
+        match_content_size(photo, proj, strategy="invalid")
+
+
+def test_match_content_size_identical():
+    """同尺寸同内容图像不应产生缩放"""
+    import pytest
+    np.random.seed(42)
+    img = np.random.rand(64, 64)
+
+    photo_out, proj_out, info = match_content_size(img, img, strategy="to_photo")
+
+    assert not info.scaling_applied, "相同图像不应缩放"
+    assert abs(info.scale_factors["h"] - 1.0) < 1e-6
+    assert abs(info.scale_factors["w"] - 1.0) < 1e-6
+
+
+def test_scale_info_namedtuple():
+    """ScaleInfo 数据结构验证"""
+    info = ScaleInfo(
+        strategy="to_photo",
+        photo_size=(100, 200),
+        proj_size=(50, 100),
+        result_size=(100, 200),
+        scale_factors={"h": 2.0, "w": 2.0},
+    )
+
+    assert info.strategy == "to_photo"
+    assert info.photo_size == (100, 200)
+    assert info.proj_size == (50, 100)
+    assert info.scaling_applied, "缩放因子 ≠1 时应返回 True"
+
+
+def test_scale_info_no_scaling():
+    """缩放因子为 1.0 时 scaling_applied 应为 False"""
+    info = ScaleInfo(
+        strategy="to_photo",
+        photo_size=(64, 64),
+        proj_size=(64, 64),
+        result_size=(64, 64),
+        scale_factors={"h": 1.0, "w": 1.0},
+    )
+    assert not info.scaling_applied
+
+
+def test_align_images_preserves_scale_info():
+    """align_images 返回的 scale_info 应完整"""
+    np.random.seed(42)
+    photo = np.random.rand(64, 64)
+    proj = np.random.rand(32, 32)
+
+    _, _, _, info = align_images(photo, proj, "minmax", scale_strategy="to_photo")
+
+    assert info.photo_size == (64, 64)
+    assert info.proj_size == (32, 32)
+    assert info.strategy == "to_photo"

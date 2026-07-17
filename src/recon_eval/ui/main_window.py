@@ -55,6 +55,6 @@ class MainWindow(QMainWindow):
             self.result_panel.clean
         )
 
-    def _on_evaluation_ready(self, img_photo, img_proj, metrics, rates, alignment):
-        self.result_panel.show_results(img_photo, img_proj, metrics, rates, alignment)
+    def _on_evaluation_ready(self, img_photo, img_proj, metrics, rates, alignment, scale_info=None):
+        self.result_panel.show_results(img_photo, img_proj, metrics, rates, alignment, scale_info)
         self.statusBar().showMessage("评价完成")

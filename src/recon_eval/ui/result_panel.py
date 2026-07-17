@@ -12,6 +12,7 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QPixmap
 from recon_eval.ui.widgets.report_table import ReportTable
 from recon_eval.core.report import save_report_md, save_report_csv
+from recon_eval.core.preprocess import ScaleInfo
 from recon_eval.core.plotting import (
     plot_difference_map, plot_profiles,
     plot_histogram_comparison, plot_side_by_side,
@@ -26,6 +27,7 @@ class ResultPanel(QGroupBox):
         self._metrics: Optional[dict] = None
         self._rates: Optional[dict] = None
         self._alignment: Optional[tuple] = None
+        self._scale_info: Optional[ScaleInfo] = None
         self._img_photo: Optional[np.ndarray] = None
         self._img_proj: Optional[np.ndarray] = None
 
@@ -109,6 +111,7 @@ class ResultPanel(QGroupBox):
         metrics: dict,
         rates: dict,
         alignment: tuple,
+        scale_info: Optional[ScaleInfo] = None,
     ):
         """显示评价结果"""
         self._img_photo = img_photo
@@ -116,8 +119,9 @@ class ResultPanel(QGroupBox):
         self._metrics = metrics
         self._rates = rates
         self._alignment = alignment
+        self._scale_info = scale_info
 
-        self.report_table.populate(metrics, rates, alignment)
+        self.report_table.populate(metrics, rates, alignment, scale_info=self._scale_info)
 
         self._show_viz("side")
 
@@ -164,7 +168,10 @@ class ResultPanel(QGroupBox):
         )
         if path:
             save_report_md(
-                self._metrics, self._rates, self._alignment, path
+                self._metrics, self._rates, self._alignment, path,
+                scale_info=self._scale_info,
+                img_photo=self._img_photo,
+                img_proj=self._img_proj,
             )
             QMessageBox.information(self, "导出成功", f"报告已保存至:\n{path}")
 
@@ -176,7 +183,7 @@ class ResultPanel(QGroupBox):
             "CSV 文件 (*.csv)"
         )
         if path:
-            save_report_csv(self._metrics, path)
+            save_report_csv(self._metrics, path, scale_info=self._scale_info)
             QMessageBox.information(self, "导出成功", f"指标已保存至:\n{path}")
 
     def _save_current_viz(self):
