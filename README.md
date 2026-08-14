@@ -2,21 +2,29 @@
 
 基于《等离子体三维点云侧视图重建结果评价方案》的桌面评估工具。
 
-## 安装
+## 快速开始
+
+### 方式一：使用可执行文件（推荐）
 
 ```bash
-pip install -e .
+# 直接运行打包好的 exe（无需安装 Python）
+dist/ReconEval.exe
 ```
 
-## 使用
+> exe 为单文件自包含，不依赖任何外部文件夹。首次启动会自解压，稍慢几秒。
+> 示例数据位于 `dist/data/`，可选，与 exe 同级放置即可方便加载。
 
-启动 GUI 应用：
+### 方式二：源码运行
 
 ```bash
+# 安装依赖
+pip install -e .
+
+# 启动 GUI 应用
 python -m recon_eval.ui.app
 ```
 
-### 流程
+### 使用流程
 
 1. 点击 **浏览 PLY** 选择点云文件
 2. 点击 **浏览图片** 选择实测照片
@@ -49,24 +57,29 @@ python -m recon_eval.ui.app
 ```
 三维重建评估/
 ├── src/recon_eval/
-│   ├── core/          # 计算引擎（无GUI依赖）
-│   │   ├── projection.py   # 点云→2D投影（任意视角）
-│   │   ├── preprocess.py   # 归一化 + FFT配准
-│   │   ├── metrics.py      # 17项评价指标
-│   │   ├── report.py       # 结构化报告生成
-│   │   └── plotting.py     # 可视化图表
-│   ├── ui/            # PyQt5 界面
+│   ├── core/              # 计算引擎（无GUI依赖）
+│   │   ├── projection.py       # 点云→2D投影（任意视角）
+│   │   ├── preprocess.py       # 归一化 + FFT配准
+│   │   ├── metrics.py          # 17项评价指标
+│   │   ├── report.py           # 结构化报告生成
+│   │   └── plotting.py         # 可视化图表
+│   ├── ui/                # PyQt5 界面
 │   │   ├── app.py, main_window.py
 │   │   ├── load_panel.py, preview_panel.py, result_panel.py
 │   │   └── widgets/
 │   │       ├── projection_cell.py  # 单个投影控件
 │   │       └── report_table.py     # 报告表格
 │   └── utils/
-│       └── ply_io.py     # PLY 文件读写
-├── tests/             # 59个单元测试/集成测试
-├── data/              # 示例数据
-└── docs/
-    └── 2026-07-16-recon-eval-platform-design.md
+│       └── ply_io.py         # PLY 文件读写
+├── tests/                 # 单元测试/集成测试
+├── data/                  # 示例数据
+├── docs/
+│   └── 2026-07-16-recon-eval-platform-design.md
+├── dist/
+│   ├── ReconEval.exe      # 单文件可执行程序（100 MB）
+│   └── data/              # 示例数据（可选，供 exe 加载）
+├── build_exe.py           # PyInstaller 打包脚本
+└── README.md
 ```
 
 ## 运行测试
@@ -75,6 +88,14 @@ python -m recon_eval.ui.app
 pytest tests/ -v
 ```
 
+## 构建可执行文件
+
+```bash
+python build_exe.py
+```
+
+输出位于 `dist/ReconEval.exe`，单文件自包含（含 numpy/scipy/PyQt5 等全部依赖），可在任意 Windows 电脑上直接运行，无需安装 Python。
+
 ## 技术栈
 
-Python 3.9+, NumPy, SciPy, Matplotlib, Pillow, PyQt5
+Python 3.9+, NumPy, SciPy, Matplotlib, Pillow, PyQt5, PyInstaller
