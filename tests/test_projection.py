@@ -42,6 +42,92 @@ def test_project_points_custom_angle():
 
     result = project_points(points, intensities, "custom", image_size=(64, 64), custom_angle=45.0)
     assert result.shape == (64, 64)
+    # 投影内容必须非空（防止退化/全零图像回归）
+    assert np.sum(result > 0) > 0
+
+
+def test_custom_angle_zero_and_full():
+    """0 度和 360 度也应生成非空自定义投影（避免自定义区域空白）"""
+    np.random.seed(42)
+    points = np.random.randn(50, 3).astype(np.float64)
+    intensities = np.ones(50)
+
+    for axis in ("x", "y", "z"):
+        r0 = project_points(
+            points, intensities, "custom", image_size=(64, 64),
+            custom_angle=0.0, custom_axis=axis,
+        )
+        r360 = project_points(
+            points, intensities, "custom", image_size=(64, 64),
+            custom_angle=360.0, custom_axis=axis,
+        )
+        assert np.sum(r0 > 0) > 0, f"axis={axis} 0 度投影为空"
+        assert np.sum(r360 > 0) > 0, f"axis={axis} 360 度投影为空"
+        # 0 度与 360 度物理等价
+        assert np.array_equal(r0, r360), f"axis={axis} 0 度与 360 度应等价"
+
+
+def test_custom_axis_default_is_y():
+    """默认旋转轴为 y，与旧版本行为一致（向后兼容）"""
+    np.random.seed(42)
+    points = np.random.randn(50, 3).astype(np.float64)
+    intensities = np.ones(50)
+
+    r_default = project_points(points, intensities, "custom", image_size=(64, 64), custom_angle=30.0)
+    r_explicit_y = project_points(
+        points, intensities, "custom", image_size=(64, 64),
+        custom_angle=30.0, custom_axis="y",
+    )
+    assert np.array_equal(r_default, r_explicit_y)
+
+
+def test_custom_axis_produces_distinct_projections():
+    """不同旋转轴应产生不同的投影图像"""
+    np.random.seed(42)
+    points = np.random.randn(100, 3).astype(np.float64)
+    intensities = np.ones(100)
+
+    results = {}
+    for axis in ("x", "y", "z"):
+        results[axis] = project_points(
+            points, intensities, "custom", image_size=(64, 64),
+            custom_angle=45.0, custom_axis=axis,
+        )
+        assert results[axis].shape == (64, 64)
+
+    # 绕不同轴旋转后投影不应相同
+    assert not np.array_equal(results["x"], results["y"])
+    assert not np.array_equal(results["y"], results["z"])
+    assert not np.array_equal(results["x"], results["z"])
+
+
+def test_custom_axis_zero_angle():
+    """旋转轴为任意轴时，0 度旋转 = 原始坐标（front 视角的 XY 平面）"""
+    np.random.seed(42)
+    points = np.random.randn(100, 3).astype(np.float64)
+    intensities = np.ones(100)
+
+    for axis in ("x", "y", "z"):
+        r0 = project_points(
+            points, intensities, "custom", image_size=(64, 64),
+            custom_angle=0.0, custom_axis=axis,
+        )
+        r_front = project_points(points, intensities, "front", image_size=(64, 64))
+        assert np.array_equal(r0, r_front), f"axis={axis} 0 度应等于 front 视角"
+
+
+def test_custom_axis_invalid():
+    """无效旋转轴应抛出 ValueError"""
+    import pytest
+    np.random.seed(42)
+    points = np.random.randn(10, 3).astype(np.float64)
+    intensities = np.ones(10)
+
+    with pytest.raises(ValueError):
+        project_points(
+            points, intensities, "custom", image_size=(64, 64),
+            custom_angle=45.0, custom_axis="w",
+        )
 
 
 def test_rotate_90():

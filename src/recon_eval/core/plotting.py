@@ -41,7 +41,7 @@ def plot_difference_map(
     """生成差异热力图"""
     diff = np.abs(img1 - img2)
     fig, ax = plt.subplots(figsize=(6, 5))
-    im = ax.imshow(diff, cmap="hot", aspect="auto")
+    im = ax.imshow(diff, cmap="hot", aspect="equal")
     ax.set_title(title)
     ax.axis("off")
     plt.colorbar(im, ax=ax, fraction=0.046, label="绝对差异")
@@ -117,12 +117,15 @@ def plot_side_by_side(
     title_photo: str = "实测照片",
     title_proj: str = "重建投影",
 ):
-    """生成并排对比图"""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 4))
-    ax1.imshow(img_photo, cmap="hot", aspect="auto")
+    """生成并排对比图
+
+    使用 aspect="equal" 保持图像原始像素宽高比，避免内容被拉伸变形。
+    """
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(10, 5))
+    ax1.imshow(img_photo, cmap="hot", aspect="equal")
     ax1.set_title(title_photo)
     ax1.axis("off")
-    ax2.imshow(img_proj, cmap="hot", aspect="auto")
+    ax2.imshow(img_proj, cmap="hot", aspect="equal")
     ax2.set_title(title_proj)
     ax2.axis("off")
     plt.tight_layout()

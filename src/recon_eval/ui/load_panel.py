@@ -5,7 +5,7 @@ import numpy as np
 from PyQt5.QtWidgets import (
     QWidget, QHBoxLayout, QPushButton, QLabel,
     QFileDialog, QDoubleSpinBox, QGroupBox, QFormLayout,
-    QProgressBar, QVBoxLayout,
+    QProgressBar, QVBoxLayout, QComboBox,
 )
 from PyQt5.QtCore import pyqtSignal, pyqtSlot, Qt, QThread, QObject, QTimer
 
@@ -17,11 +17,12 @@ class ProjectionWorker(QObject):
     finished = pyqtSignal(object, object, object, object)  # (photo, projections, points, intensities)
     error = pyqtSignal(str)               # 错误信息
 
-    def __init__(self, ply_path: str, photo_path: str, custom_angle: float):
+    def __init__(self, ply_path: str, photo_path: str, custom_angle: float, custom_axis: str = "y"):
         super().__init__()
         self._ply_path = ply_path
         self._photo_path = photo_path
         self._custom_angle = custom_angle
+        self._custom_axis = custom_axis
 
     @pyqtSlot()
     def run(self):
@@ -39,17 +40,24 @@ class ProjectionWorker(QObject):
             points, intensities = load_ply(self._ply_path)
 
             # 3. 计算统一缩放比例：确保不同视角中同一物理尺寸映射到相同像素数
+            #    基准 = 照片中等离子体的实际内容尺寸（而非整个画布），
+            #    否则投影等离子体会被等比放大到充满画布，与实测尺寸不符。
+            from recon_eval.core.preprocess import _detect_content_bbox
             image_size = photo.shape
             x_range = points[:, 0].max() - points[:, 0].min()
             y_range = points[:, 1].max() - points[:, 1].min()
             z_range = points[:, 2].max() - points[:, 2].min()
             max_extent = max(x_range, y_range, z_range)
-            h, w = image_size
-            canvas_max = max(w, h)
+
+            # 检测照片中等离子体的内容外接矩形，以其尺寸为投影缩放基准
+            pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(photo)
+            photo_content_w = pc_max - pc_min + 1
+            photo_content_h = pr_max - pr_min + 1
+            canvas_max = max(photo_content_w, photo_content_h)
             reference_scale = (canvas_max - 1) / max_extent if max_extent > 0 else 1.0
 
             projections = {}
-            total_tasks = 4 if self._custom_angle not in (0, 360) else 3
+            total_tasks = 4
 
             for idx, (key, angle) in enumerate([
                 ("side", "side"),
@@ -63,14 +71,14 @@ class ProjectionWorker(QObject):
                     reference_scale=reference_scale,
                 )
 
-            # 4. 自定义视角
-            if self._custom_angle not in (0, 360):
-                self.progress.emit(85, "生成自定义视角投影...")
-                projections["custom"] = project_points(
-                    points, intensities, "custom", image_size,
-                    custom_angle=self._custom_angle,
-                    reference_scale=reference_scale,
-                )
+            # 4. 自定义视角（始终生成，0/360 度时内容与 front 相同但保留卡片）
+            self.progress.emit(85, f"生成自定义视角投影 (绕{self._custom_axis}轴)...")
+            projections["custom"] = project_points(
+                points, intensities, "custom", image_size,
+                custom_angle=self._custom_angle,
+                custom_axis=self._custom_axis,
+                reference_scale=reference_scale,
+            )
 
             self.progress.emit(100, "投影完成")
             self.finished.emit(photo, projections, points, intensities)
@@ -117,6 +125,13 @@ class LoadPanel(QGroupBox):
         form_layout.addRow("实测照片:", photo_layout)
 
         angle_layout = QHBoxLayout()
+        self.axis_combo = QComboBox()
+        self.axis_combo.addItem("绕 Y 轴", "y")
+        self.axis_combo.addItem("绕 X 轴", "x")
+        self.axis_combo.addItem("绕 Z 轴", "z")
+        self.axis_combo.setToolTip("自定义视角的旋转轴：点云绕该轴旋转指定角度后再投影")
+        angle_layout.addWidget(self.axis_combo)
+
         self.angle_spin = QDoubleSpinBox()
         self.angle_spin.setRange(0, 360)
         self.angle_spin.setValue(45)
@@ -136,7 +151,7 @@ class LoadPanel(QGroupBox):
         clean_layout = QHBoxLayout()
         self.btn_clean = QPushButton("🗑 清理")
         self.btn_clean.clicked.connect(self._do_clean)
-        self.btn_clean.setToolTip("终止当前任务并重置所有面板，换文件前先清理")
+        self.btn_clean.setToolTip("清理投影与评估结果，保留已上传的点云和照片（更换文件请重新浏览选择）")
         clean_layout.addStretch()
         clean_layout.addWidget(self.btn_clean)
         main_layout.addLayout(clean_layout)
@@ -189,7 +204,8 @@ class LoadPanel(QGroupBox):
 
         self._thread = QThread(self)
         self._worker = ProjectionWorker(
-            self._ply_path, self._photo_path, self.angle_spin.value()
+            self._ply_path, self._photo_path,
+            self.angle_spin.value(), self.axis_combo.currentData()
         )
         self._worker.moveToThread(self._thread)
 
@@ -252,15 +268,17 @@ class LoadPanel(QGroupBox):
         self.status_label.setVisible(False)
 
     def _do_clean(self):
-        """完全清理：停止线程、重置 UI、通知面板清空"""
+        """清理投影/评估结果：停止线程、重置进度，保留已上传的点云与照片。
+
+        如需更换文件，通过"浏览 PLY..."/"浏览图片..."重新选择即可。
+        """
         self._clean_panel()
         self._restore_button()
-        self.ply_label.setText("未选择")
-        self.photo_label.setText("未选择")
-        self._ply_path = None
-        self._photo_path = None
-        self.btn_generate.setEnabled(False)
+        # 保留 _ply_path / _photo_path 及标签显示，避免重复上传
+        self.btn_generate.setEnabled(
+            self._ply_path is not None and self._photo_path is not None
+        )
         main_win = self.window()
         if hasattr(main_win, 'statusBar'):
-            main_win.statusBar().showMessage("已清理 — 请重新加载文件")
+            main_win.statusBar().showMessage("已清理 — 文件保留，可重新生成投影")
         self.cleanRequested.emit()

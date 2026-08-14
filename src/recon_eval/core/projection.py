@@ -7,17 +7,62 @@ from scipy.ndimage import gaussian_filter
 def _is_even_grid(coords: np.ndarray) -> bool:
     """检测坐标值是否构成等间距规则网格。
 
-    通过相邻间距的变异系数判断（CV < 1% 视为规则网格）。
+    以间距中位数为基准，容忍少量缺失层（异常间距）。
+    当异常间距占比 < 5% 且其余间距的 CV < 1% 时，仍视为规则网格。
     对于 < 3 个唯一值的情况，保守地返回 True（不阻止面积渲染）。
     """
     if len(coords) < 3:
         return True
     spacings = np.diff(coords)
+    base = np.median(spacings)
+    if base == 0:
+        return True
+    # 异常间距：超过基准 1.5 倍的视为缺失层（如间距 2.0 vs 基准 1.0）
+    outliers = (spacings > base * 1.5).sum()
+    if outliers / len(spacings) < 0.05:
+        # 异常占比很小，用正常间距计算 CV
+        normal = spacings[spacings <= base * 1.5]
+        cv = np.std(normal) / base if base > 0 else 0
+        return bool(cv < 0.01)
+    # 兜底：原始逻辑
     mean_s = spacings.mean()
     if mean_s == 0:
         return True
     cv = np.std(spacings) / mean_s
     return cv < 0.01
+
+
+def _rotation_matrix(axis: str, angle_deg: float) -> np.ndarray:
+    """构造绕指定坐标轴旋转 angle_deg 度的 3D 旋转矩阵（右手系，度）。
+
+    Args:
+        axis: "x" | "y" | "z"
+        angle_deg: 旋转角度（度）
+
+    Returns:
+        (3, 3) 旋转矩阵 R，使旋转后坐标 = points @ R.T
+    """
+    rad = np.deg2rad(angle_deg)
+    cos_a, sin_a = np.cos(rad), np.sin(rad)
+    if axis == "x":
+        return np.array([
+            [1, 0, 0],
+            [0, cos_a, -sin_a],
+            [0, sin_a, cos_a],
+        ])
+    if axis == "y":
+        return np.array([
+            [cos_a, 0, sin_a],
+            [0, 1, 0],
+            [-sin_a, 0, cos_a],
+        ])
+    if axis == "z":
+        return np.array([
+            [cos_a, -sin_a, 0],
+            [sin_a, cos_a, 0],
+            [0, 0, 1],
+        ])
+    raise ValueError(f"不支持的旋转轴: '{axis}'，可选: 'x', 'y', 'z'")
 
 
 def project_points(
@@ -26,6 +71,7 @@ def project_points(
     view_angle: str = "side",
     image_size: Tuple[int, int] = (512, 512),
     custom_angle: Optional[float] = None,
+    custom_axis: str = "y",
     rotation: int = 0,
     smooth_sigma: Optional[float] = None,
     reference_scale: Optional[float] = None,
@@ -48,6 +94,9 @@ def project_points(
         view_angle: "front" | "side" | "top" | "custom"
         image_size: (height, width) 输出图像尺寸
         custom_angle: 自定义视角时的角度（度），仅 view_angle="custom" 时使用
+        custom_axis: 自定义视角时的旋转轴 "x" | "y" | "z"，
+                     仅 view_angle="custom" 时使用。点云绕该轴旋转
+                     custom_angle 度后再投影到 XY 平面。
         rotation: 投影平面内的旋转角度（度，90 的倍数），
                   在栅格化前旋转 2D 坐标，保持输出尺寸不变
         smooth_sigma: 高斯平滑 sigma 值。规则栅格点云经过体素面积渲染后
@@ -61,13 +110,7 @@ def project_points(
         (H, W) 投影灰度图，值域 [0, ∞)
     """
     if view_angle == "custom" and custom_angle is not None:
-        rad = np.deg2rad(custom_angle)
-        cos_a, sin_a = np.cos(rad), np.sin(rad)
-        rotation_matrix = np.array([
-            [cos_a, 0, sin_a],
-            [0, 1, 0],
-            [-sin_a, 0, cos_a]
-        ])
+        rotation_matrix = _rotation_matrix(custom_axis, custom_angle)
         rotated = points @ rotation_matrix.T
         base_x, base_y = rotated[:, 0], rotated[:, 1]
     elif view_angle == "front":
