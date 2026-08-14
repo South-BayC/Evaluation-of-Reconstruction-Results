@@ -44,9 +44,15 @@ class ReportTable(QTableWidget):
             rows.append(("图像信息", "投影原始尺寸", f"{jw} × {jh}", "—"))
             if scale_info.scaling_applied:
                 strategy_map = {
-                    "to_photo": "以照片为基准",
-                    "to_proj": "以投影为基准",
-                    "to_unified": "统一中间尺寸",
+                    "to_photo": "以照片为基准（外接矩形等比）",
+                    "to_proj": "以投影为基准（外接矩形等比）",
+                    "to_unified": "统一中间尺寸（外接矩形等比）",
+                    "contour_area": "强度轮廓匹配（面积法加权LS）",
+                    "contour_dist": "强度轮廓匹配（距离法加权LS）",
+                    "contour_median": "强度轮廓匹配（距离法中位数）",
+                    "aniso_bbox": "各向异性缩放（外轮廓 bbox）",
+                    "aniso_core": "核各向异性缩放（核 bbox）",
+                    "none": "不缩放",
                 }
                 sf = scale_info.scale_factors
                 rows.append(("图像信息", "缩放策略", strategy_map.get(scale_info.strategy, scale_info.strategy), "—"))

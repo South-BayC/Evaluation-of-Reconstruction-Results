@@ -44,9 +44,15 @@ def generate_report_text(
         lines.append(f"  投影原始尺寸: {jw} × {jh}")
         if scale_info.scaling_applied:
             strategy_map = {
-                "to_photo": "以照片分辨率为基准（投影缩放适配照片）",
-                "to_proj": "以投影分辨率为基准（照片缩放适配投影）",
-                "to_unified": "统一中间尺寸（两者同时缩放）",
+                "to_photo": "以照片分辨率为基准（投影缩放适配照片，外接矩形等比）",
+                "to_proj": "以投影分辨率为基准（照片缩放适配投影，外接矩形等比）",
+                "to_unified": "统一中间尺寸（两者同时缩放，外接矩形等比）",
+                "contour_area": "强度轮廓匹配（面积法加权LS，统一等比缩放）",
+                "contour_dist": "强度轮廓匹配（距离法加权LS，统一等比缩放）",
+                "contour_median": "强度轮廓匹配（距离法中位数，统一等比缩放）",
+                "aniso_bbox": "各向异性缩放（外轮廓 bbox 独立缩放 h/w）",
+                "aniso_core": "核各向异性缩放（核 bbox 独立缩放 h/w）",
+                "none": "不缩放（仅统一画布）",
             }
             desc = strategy_map.get(scale_info.strategy, scale_info.strategy)
             sf = scale_info.scale_factors
@@ -145,9 +151,15 @@ def generate_report_md(
         lines.append(f"| 投影原始尺寸 | {jw} × {jh} |")
         if scale_info.scaling_applied:
             strategy_map = {
-                "to_photo": "以照片分辨率为基准",
-                "to_proj": "以投影分辨率为基准",
-                "to_unified": "统一中间尺寸",
+                "to_photo": "以照片分辨率为基准（外接矩形等比）",
+                "to_proj": "以投影分辨率为基准（外接矩形等比）",
+                "to_unified": "统一中间尺寸（外接矩形等比）",
+                "contour_area": "强度轮廓匹配（面积法加权LS）",
+                "contour_dist": "强度轮廓匹配（距离法加权LS）",
+                "contour_median": "强度轮廓匹配（距离法中位数）",
+                "aniso_bbox": "各向异性缩放（外轮廓 bbox）",
+                "aniso_core": "核各向异性缩放（核 bbox）",
+                "none": "不缩放",
             }
             sf = scale_info.scale_factors
             lines.append(f"| 缩放策略 | {strategy_map.get(scale_info.strategy, scale_info.strategy)} |")

@@ -48,18 +48,45 @@ def _show_resolution_dialog(
 
     group = QButtonGroup(dialog)
 
-    rb_photo = QRadioButton("以照片分辨率为基准（缩放投影匹配照片）")
-    rb_photo.setChecked(True)
-    group.addButton(rb_photo, 1)
+    # 推荐：强度轮廓匹配（面积法加权LS，统一等比缩放）
+    rb_contour_area = QRadioButton(
+        "强度轮廓匹配（面积法加权LS）——推荐，依据等离子体各强度轮廓尺寸统一缩放"
+    )
+    rb_contour_area.setChecked(True)
+    group.addButton(rb_contour_area, 1)
+    layout.addWidget(rb_contour_area)
+
+    rb_contour_dist = QRadioButton("强度轮廓匹配（距离法加权LS）")
+    group.addButton(rb_contour_dist, 2)
+    layout.addWidget(rb_contour_dist)
+
+    rb_contour_median = QRadioButton("强度轮廓匹配（距离法中位数）")
+    group.addButton(rb_contour_median, 3)
+    layout.addWidget(rb_contour_median)
+
+    rb_photo = QRadioButton("以照片分辨率为基准（缩放投影匹配照片，外接矩形）")
+    group.addButton(rb_photo, 4)
     layout.addWidget(rb_photo)
 
     rb_proj = QRadioButton("以投影分辨率为基准（缩放照片匹配投影）")
-    group.addButton(rb_proj, 2)
+    group.addButton(rb_proj, 5)
     layout.addWidget(rb_proj)
 
     rb_mid = QRadioButton("统一中间尺寸（两者同时缩放）")
-    group.addButton(rb_mid, 3)
+    group.addButton(rb_mid, 6)
     layout.addWidget(rb_mid)
+
+    rb_aniso = QRadioButton("各向异性缩放（外轮廓 bbox 独立缩放 h/w，可能变形）")
+    group.addButton(rb_aniso, 7)
+    layout.addWidget(rb_aniso)
+
+    rb_aniso_core = QRadioButton("核各向异性缩放（核 bbox 独立缩放 h/w，IoU 最高，可能变形）")
+    group.addButton(rb_aniso_core, 8)
+    layout.addWidget(rb_aniso_core)
+
+    rb_none = QRadioButton("不缩放（仅统一画布，保持原尺寸）")
+    group.addButton(rb_none, 9)
+    layout.addWidget(rb_none)
 
     layout.addSpacing(12)
 
@@ -77,8 +104,18 @@ def _show_resolution_dialog(
     if dialog.exec() != QDialog.Accepted:
         return None
 
-    mapping = {1: "to_photo", 2: "to_proj", 3: "to_unified"}
-    return mapping.get(group.checkedId(), "to_photo")
+    mapping = {
+        1: "contour_area",
+        2: "contour_dist",
+        3: "contour_median",
+        4: "to_photo",
+        5: "to_proj",
+        6: "to_unified",
+        7: "aniso_bbox",
+        8: "aniso_core",
+        9: "none",
+    }
+    return mapping.get(group.checkedId(), "contour_area")
 
 
 class PreviewPanel(QGroupBox):
@@ -217,20 +254,29 @@ class PreviewPanel(QGroupBox):
             image_size = (height, width)
 
             # 计算统一缩放比例（与初始投影一致）
+            # 基准 = 照片中等离子体的内容尺寸，而非画布，保证投影与实测尺寸匹配
             xr = self._points[:, 0].max() - self._points[:, 0].min()
             yr = self._points[:, 1].max() - self._points[:, 1].min()
             zr = self._points[:, 2].max() - self._points[:, 2].min()
             max_extent = max(xr, yr, zr)
-            canvas_max = max(width, height)
+            if self._photo is not None:
+                pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(self._photo)
+                content_w = pc_max - pc_min + 1
+                content_h = pr_max - pr_min + 1
+                canvas_max = max(content_w, content_h)
+            else:
+                canvas_max = max(width, height)
             reference_scale = (canvas_max - 1) / max_extent if max_extent > 0 else 1.0
 
-            # 获取自定义视角角度
+            # 获取自定义视角角度与旋转轴
             custom_angle = None
+            custom_axis = "y"
             if view_name == "custom":
                 from PyQt5.QtWidgets import QApplication
                 for w in QApplication.topLevelWidgets():
                     if hasattr(w, 'load_panel'):
                         custom_angle = w.load_panel.angle_spin.value()
+                        custom_axis = w.load_panel.axis_combo.currentData()
                         break
 
             new_proj = project_points(
@@ -238,6 +284,7 @@ class PreviewPanel(QGroupBox):
                 view_angle=view_name,
                 image_size=image_size,
                 custom_angle=custom_angle,
+                custom_axis=custom_axis,
                 reference_scale=reference_scale,
             )
             cell.update_image(new_proj)
@@ -267,7 +314,8 @@ class PreviewPanel(QGroupBox):
                         )
 
                 # --- 分辨率检查 + 用户确认对话框 ---
-                scale_strategy = "to_photo"
+                # 默认采用强度轮廓匹配（面积法加权LS，依据等离子体轮廓尺寸统一缩放）
+                scale_strategy = "contour_area"
                 # 检测两图内容区域尺寸差异是否显著
                 pr_min, pr_max, pc_min, pc_max = _detect_content_bbox(photo)
                 jr_min, jr_max, jc_min, jc_max = _detect_content_bbox(proj)

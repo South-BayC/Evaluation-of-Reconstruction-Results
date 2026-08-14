@@ -16,4 +16,8 @@ Thumbs.db
 # Test cache
 .pytest_cache/
 
+# 测试运行时生成的渲染产物
+tests/*.png
+tests/*_fixed.png
+
 

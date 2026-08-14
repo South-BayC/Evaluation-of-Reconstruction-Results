@@ -5,6 +5,7 @@ from recon_eval.core.preprocess import (
     zscore_normalize,
     align_images,
     match_content_size,
+    estimate_content_scale,
     ScaleInfo,
     _detect_content_bbox,
 )
@@ -53,7 +54,7 @@ def test_phase_correlation_identity():
 
     assert dx == 0
     assert dy == 0
-    assert scale_info.strategy == "to_photo"
+    assert scale_info.strategy == "contour_area", "默认缩放策略应为强度轮廓匹配（面积法加权LS）"
     assert scale_info.photo_size == (64, 64)
     assert scale_info.proj_size == (64, 64)
 
@@ -185,6 +186,130 @@ def test_match_content_size_identical():
     assert not info.scaling_applied, "相同图像不应缩放"
     assert abs(info.scale_factors["h"] - 1.0) < 1e-6
     assert abs(info.scale_factors["w"] - 1.0) < 1e-6
+
+
+# ==================== 强度轮廓匹配策略测试 ====================
+
+
+def _make_ellipse_plasma(h, w, ry, rx, intensity=1.0):
+    """生成一个椭圆高斯等离子体图像（内容区与画布一致）"""
+    ys, xs = np.mgrid[0:h, 0:w]
+    cy, cx = h / 2.0, w / 2.0
+    dist = ((xs - cx) / rx) ** 2 + ((ys - cy) / ry) ** 2
+    img = np.zeros((h, w))
+    img[dist <= 1.0] = intensity
+    return img
+
+
+def test_estimate_content_scale_area_identical():
+    """面积法：相同图像应返回缩放因子 1.0"""
+    img = _make_ellipse_plasma(100, 100, 30, 40)
+    s = estimate_content_scale(img, img, method="contour_area")
+    assert abs(s - 1.0) < 1e-6
+
+
+def test_estimate_content_scale_area_half_size():
+    """面积法：投影为照片一半大小时，缩放因子应约为 2.0"""
+    photo = _make_ellipse_plasma(100, 100, 30, 40)
+    proj = _make_ellipse_plasma(50, 50, 15, 20)
+    s = estimate_content_scale(photo, proj, method="contour_area")
+    assert abs(s - 2.0) < 0.3, f"s={s}"
+
+
+def test_estimate_content_scale_dist_identical():
+    """距离法：相同图像应返回缩放因子 1.0"""
+    img = _make_ellipse_plasma(100, 100, 30, 40)
+    s = estimate_content_scale(img, img, method="contour_dist")
+    assert abs(s - 1.0) < 1e-6
+
+
+def test_estimate_content_scale_invalid_method():
+    """无效方法应抛出 ValueError"""
+    import pytest
+    img = _make_ellipse_plasma(50, 50, 10, 10)
+    with pytest.raises(ValueError):
+        estimate_content_scale(img, img, method="invalid")
+
+
+def test_match_content_size_contour_area():
+    """match_content_size 策略 contour_area: 投影等比缩放，照片不变"""
+    np.random.seed(42)
+    photo = np.zeros((100, 100))
+    photo[20:80, 20:80] = np.random.rand(60, 60)
+    proj = np.random.rand(40, 40)
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="contour_area")
+
+    assert photo_out.shape == (100, 100), "照片应保持原尺寸"
+    assert proj_out.shape == (100, 100), "投影应缩放至照片画布尺寸"
+    assert info.strategy == "contour_area"
+    assert info.photo_size == (100, 100)
+    assert info.proj_size == (40, 40)
+    # 投影应发生缩放（缩放因子 ≠ 1）
+    assert info.scale_factors["h"] != 1.0
+    assert abs(info.scale_factors["h"] - info.scale_factors["w"]) < 1e-6, "等比缩放"
+
+
+def test_match_content_size_none():
+    """match_content_size 策略 none: 不缩放，统一到最大画布"""
+    np.random.seed(42)
+    photo = np.zeros((100, 100))
+    photo[25:75, 25:75] = np.random.rand(50, 50)
+    proj = np.random.rand(40, 40)
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="none")
+
+    assert photo_out.shape == proj_out.shape, "两图输出尺寸应一致"
+    assert photo_out.shape == (100, 100), "统一画布应为 max(100, 40)=100"
+    assert not info.scaling_applied, "none 策略不应标记为发生缩放"
+    assert info.strategy == "none"
+    assert abs(info.scale_factors["h"] - 1.0) < 1e-6
+
+
+def test_match_content_size_aniso_bbox():
+    """match_content_size 策略 aniso_bbox: 各向异性缩放 h/w 独立"""
+    np.random.seed(42)
+    photo = np.zeros((100, 100))
+    photo[20:80, 20:80] = np.random.rand(60, 60)
+    proj = np.random.rand(40, 40)
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="aniso_bbox")
+
+    assert info.strategy == "aniso_bbox"
+    assert info.scale_factors["h"] == 60 / 40
+    assert info.scale_factors["w"] == 60 / 40
+
+
+def test_match_content_size_aniso_core():
+    """match_content_size 策略 aniso_core: 按核 bbox 独立缩放 h/w"""
+    np.random.seed(42)
+    # 照片 100×100，核（高强度）40×30 居中，外轮廓区为低强度光晕（< 0.30 阈值）
+    photo = np.zeros((100, 100))
+    photo[20:80, 30:70] = 0.2  # 外轮廓区（低强度光晕）
+    photo[30:70, 35:65] = 1.0  # 核（高强度，40×30）
+    # 投影 50×50，核 20×14 居中
+    proj = np.zeros((50, 50))
+    proj[10:40, 15:35] = 0.2
+    proj[15:35, 18:32] = 1.0  # 核（20×14）
+
+    photo_out, proj_out, info = match_content_size(photo, proj, strategy="aniso_core")
+
+    assert info.strategy == "aniso_core"
+    # 核 bbox: 照片核 40×30，投影核 20×14
+    assert abs(info.scale_factors["h"] - 40 / 20) < 1e-9, f"h={info.scale_factors['h']}"
+    assert abs(info.scale_factors["w"] - 30 / 14) < 1e-9, f"w={info.scale_factors['w']}"
+    assert photo_out.shape == proj_out.shape
+
+
+def test_match_content_size_invalid_strategy_new_options():
+    """无效策略应抛出 ValueError（含新策略枚举）"""
+    import pytest
+    photo = np.zeros((10, 10))
+    proj = np.ones((10, 10))
+    for valid in ("contour_area", "contour_dist", "contour_median", "aniso_bbox", "aniso_core", "none"):
+        match_content_size(photo, proj, strategy=valid)  # 不应抛出
+    with pytest.raises(ValueError, match="不支持的缩放策略"):
+        match_content_size(photo, proj, strategy="invalid")
 
 
 def test_scale_info_namedtuple():
